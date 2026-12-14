@@ -5,8 +5,10 @@ audio, and stores each prediction in SQLite.
 """
 import io
 import os
+from datetime import timedelta, timezone
 from pathlib import Path
 
+import joblib
 import numpy as np
 import torch
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
@@ -17,7 +19,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from database import Prediction, SessionLocal, init_db
-from model_def import N_SAMPLES, SpoofCNN, fix_length, load_audio, to_logmel
+from model_def import N_SAMPLES, SpoofCNN, fix_length, load_audio, to_logmel, to_mfcc_stats
 
 BASE_DIR = Path(__file__).resolve().parent
 MODEL_PATH = BASE_DIR / "model.pt"
@@ -31,6 +33,12 @@ app = FastAPI(title="Deepfake Voice Detection System")
 STATIC_DIR.mkdir(exist_ok=True)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
+
+# Times are stored in UTC; show them in Indian Standard Time (UTC+5:30) on the pages.
+IST = timezone(timedelta(hours=5, minutes=30))
+templates.env.filters["ist"] = lambda dt: (
+    dt.replace(tzinfo=timezone.utc).astimezone(IST).strftime("%d-%m-%Y %I:%M:%S %p")
+)
 init_db()
 
 if not (STATIC_DIR / "bootstrap.min.css").exists():
@@ -45,6 +53,16 @@ if MODEL_PATH.exists():
     model_loaded = True
 
 
+# ---- Optional second algorithm: Random Forest on MFCC statistics (made by train_rf.py) ----
+RF_PATH = BASE_DIR / "rf_model.joblib"
+rf_model = None
+if RF_PATH.exists():
+    try:
+        rf_model = joblib.load(RF_PATH)
+    except Exception as e:  # e.g. scikit-learn version mismatch
+        print(f"WARNING: could not load rf_model.joblib ({e}). Continuing with the CNN only.")
+
+
 def get_db():
     db = SessionLocal()
     try:
@@ -53,18 +71,33 @@ def get_db():
         db.close()
 
 
-def predict_probs(y):
-    """Split long audio into 4s windows (max 5) and average the predictions.
-
-    Returns a tensor [p_real, p_fake].
-    """
+def split_windows(y):
+    """Cut the audio into 4 s windows (at most 5)."""
     chunks = [y[i:i + N_SAMPLES] for i in range(0, len(y), N_SAMPLES)][:5]
     if len(chunks) > 1 and len(chunks[-1]) < N_SAMPLES // 2:
         chunks = chunks[:-1]  # drop a tiny trailing piece
+    return chunks
+
+
+def predict_probs(y):
+    """Algorithm 1 (CNN): average the predictions of all windows.
+
+    Returns a tensor [p_real, p_fake].
+    """
+    chunks = split_windows(y)
     feats = np.stack([to_logmel(fix_length(c)) for c in chunks])
     x = torch.tensor(feats).unsqueeze(1)
     with torch.no_grad():
         return torch.softmax(model(x), dim=1).mean(0)
+
+
+def rf_probs(y):
+    """Algorithm 2 (Random Forest): MFCC statistics of each window, averaged.
+
+    Returns an array [p_real, p_fake].
+    """
+    feats = np.stack([to_mfcc_stats(fix_length(c)) for c in split_windows(y)])
+    return rf_model.predict_proba(feats).mean(axis=0)
 
 
 # ---- Pages ----
@@ -137,8 +170,21 @@ async def predict(audio: UploadFile = File(...), db: Session = Depends(get_db)):
     label = "fake" if p_fake > p_real else "real"
     confidence = round(max(p_real, p_fake), 4)
 
-    # 4. Store in history
+    result = {"label": label, "confidence": confidence, "filename": filename,
+              "models": {"cnn": {"label": label, "confidence": confidence}}}
+
+    # 3b. Second algorithm (only if rf_model.joblib exists). The CNN stays the main verdict.
+    if rf_model is not None:
+        try:
+            rp = rf_probs(y)
+            rf_label = "fake" if rp[1] > rp[0] else "real"
+            result["models"]["random_forest"] = {"label": rf_label, "confidence": round(float(max(rp)), 4)}
+            result["agree"] = rf_label == label
+        except Exception as e:
+            print(f"WARNING: Random Forest prediction failed ({e}).")
+
+    # 4. Store in history (the CNN result)
     db.add(Prediction(filename=filename[:255], label=label, confidence=confidence))
     db.commit()
 
-    return {"label": label, "confidence": confidence, "filename": filename}
+    return result
