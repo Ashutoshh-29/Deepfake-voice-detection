@@ -43,10 +43,7 @@ def to_logmel(y):
 
 
 def to_mfcc_stats(y, n_mfcc=40):
-    """Waveform -> 1D MFCC summary (mean + std per coefficient).
-
-    Used by the classical baseline (Random Forest) in evaluate.py.
-    """
+    """Waveform -> 1D MFCC summary (mean + std per coefficient)."""
     mfcc = librosa.feature.mfcc(y=y, sr=SR, n_mfcc=n_mfcc, n_fft=N_FFT, hop_length=HOP)
     return np.concatenate([mfcc.mean(axis=1), mfcc.std(axis=1)]).astype(np.float32)
 
